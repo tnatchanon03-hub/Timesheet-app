@@ -184,6 +184,11 @@
         .save-status { text-align: center; font-size: .75rem; color: var(--pos); min-height: 16px; margin-top: 4px; }
         .sync-status { text-align: center; font-size: .75rem; color: var(--muted); min-height: 16px; }
         .sync-status.error { color: var(--neg); }
+        .sync-warn { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; padding: 12px 14px; border-radius: 16px; border: 1px solid var(--neg); background: var(--surface); background: color-mix(in srgb, var(--neg) 12%, var(--surface)); color: var(--text); font-size: .84rem; line-height: 1.4; }
+        .sync-warn[hidden] { display: none; }
+        .sync-warn .msg { flex: 1; }
+        .sync-warn b { color: var(--neg); }
+        .sync-warn button { flex: none; border: 0; border-radius: 10px; padding: 8px 12px; background: var(--neg); color: #fff; font-weight: 700; font-size: .8rem; cursor: pointer; }
         .hide-for-export { display: none !important; }
         body.exporting td.day-cell { text-decoration: none; }
         body.exporting tr.is-today td { box-shadow: none; }
@@ -241,6 +246,11 @@
 
     <!-- ============ DAILY VIEW ============ -->
     <div class="view active" id="view-daily">
+        <!-- เตือนเมื่อข้อมูลยังไม่ได้สำรองขึ้น Google Sheets (เครื่องพัง/หาย = ข้อมูลหาย) -->
+        <div class="sync-warn no-export" id="syncWarn" role="alert" hidden>
+            <div class="msg" id="syncWarnMsg"></div>
+            <button id="syncWarnBtn" type="button"></button>
+        </div>
         <div class="month-nav no-export">
             <button class="icon-btn" onclick="shiftMonth(-1)" aria-label="เดือนก่อนหน้า">
                 <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
@@ -1264,6 +1274,51 @@
             el.innerText = text;
             el.classList.toggle('error', !!isError);
         });
+        renderSyncWarning();
+    }
+
+    // ---- แจ้งเตือนเมื่อไม่ได้สำรองข้อมูลขึ้นคลาวด์นานเกินไป ----
+    // "สำรองล่าสุด" = ครั้งล่าสุดที่คุยกับ Google Sheets สำเร็จ และไม่มีค่าค้างส่งเหลืออยู่
+    // (ดึงได้แต่ส่งไม่ได้ ก็ยังนับว่าไม่ได้สำรอง)
+    const SYNC_LAST_OK_KEY = "ts_sync_last_ok";
+    const SYNC_WATCH_SINCE_KEY = "ts_sync_watch_since"; // เริ่มนับตั้งแต่เปิดซิงก์/อัปเดตแอป ถ้ายังไม่เคยสำเร็จ
+    const SYNC_WARN_AFTER_MS = 2 * 24 * 60 * 60 * 1000;
+    const TH_MONTHS = ['ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.'];
+    function fmtStamp(ms) {
+        const d = new Date(ms);
+        return `${d.getDate()} ${TH_MONTHS[d.getMonth()]} ${d.getHours().toString().padStart(2, '0')}:${d.getMinutes().toString().padStart(2, '0')}`;
+    }
+    function lastSyncOk() { return parseInt(storageGet(SYNC_LAST_OK_KEY) || "0", 10) || 0; }
+    function noteSyncOk() {
+        if (Object.keys(getDirty()).length) return false;
+        storageSet(SYNC_LAST_OK_KEY, String(Date.now()));
+        return true;
+    }
+    function renderSyncWarning() {
+        const box = document.getElementById('syncWarn');
+        if (!box) return;
+        const msg = document.getElementById('syncWarnMsg'), btn = document.getElementById('syncWarnBtn');
+        if (!getSyncConfig()) {
+            msg.innerHTML = '<b>ยังไม่ได้สำรองข้อมูล</b> ถ้าเครื่องพังหรือหาย ข้อมูลเวลาทำงานจะหายทั้งหมด ตั้งค่าซิงก์ Google Sheets ก่อนนะ';
+            btn.innerText = 'ตั้งค่า';
+            btn.onclick = () => switchTab('settings');
+            box.hidden = false;
+            return;
+        }
+        let since = parseInt(storageGet(SYNC_WATCH_SINCE_KEY) || "0", 10);
+        if (!since) { since = Date.now(); storageSet(SYNC_WATCH_SINCE_KEY, String(since)); }
+        const ok = lastSyncOk();
+        const ref = Math.max(ok, since);
+        if (Date.now() - ref < SYNC_WARN_AFTER_MS) { box.hidden = true; return; }
+        const days = Math.floor((Date.now() - ref) / 86400000);
+        msg.innerHTML = `<b>ข้อมูลยังไม่ได้สำรองขึ้นคลาวด์มา ${days} วัน</b> (${ok ? 'สำเร็จล่าสุด ' + fmtStamp(ok) : 'ยังไม่เคยสำเร็จบนเครื่องนี้'}) ` +
+            'ถ้าเครื่องพังตอนนี้ ข้อมูลช่วงนี้จะหาย ต่อเน็ตแล้วกดซิงก์ ถ้ายังไม่ได้ให้เช็ก URL/รหัสลับในตั้งค่า';
+        btn.innerText = 'ซิงก์ตอนนี้';
+        btn.onclick = () => syncNow();
+        box.hidden = false;
+    }
+    function syncOkText(prefix) {
+        return noteSyncOk() ? `☁️ ${prefix} · สำรองล่าสุด ${fmtStamp(lastSyncOk())}` : `☁️ ${prefix} ${timeNow()} (กำลังส่งค่าที่แก้ขึ้นไป...)`;
     }
     function timeNow() {
         const n = new Date();
@@ -1298,7 +1353,7 @@
             const d = getDirty();
             keys.forEach(k => { if (storageGet(k) === (k in items ? items[k] : null)) delete d[k]; });
             setDirty(d);
-            setSyncStatus(`☁️ ซิงก์ขึ้น Google Sheets แล้ว ${timeNow()}`);
+            setSyncStatus(syncOkText('ซิงก์ขึ้น Google Sheets แล้ว'));
         } catch (e) {
             setSyncStatus(e.message === 'unauthorized' ? '☁️ ซิงก์ไม่สำเร็จ: รหัสลับไม่ถูกต้อง' : '☁️ ยังซิงก์ไม่ได้ (ออฟไลน์?) จะลองใหม่อัตโนมัติ', true);
         } finally {
@@ -1411,7 +1466,7 @@
             syncPullDone = true;
             if (applyDataFixesOnce()) changed = true;
             seedInitDataOnce();
-            setSyncStatus(`☁️ ซิงก์กับ Google Sheets แล้ว ${timeNow()}`);
+            setSyncStatus(syncOkText('ซิงก์กับ Google Sheets แล้ว'));
             syncPush();
             return changed;
         } catch (e) {
@@ -1696,6 +1751,8 @@
             if (!getSyncConfig()) applyDataFixesOnce();
             selectMonth(pickStartMonth());
             changeMonth();
+            if (getSyncConfig() && lastSyncOk()) setSyncStatus(`☁️ สำรองล่าสุด ${fmtStamp(lastSyncOk())}`);
+            renderSyncWarning();
             if (getSyncConfig()) syncNow();
         });
     });
