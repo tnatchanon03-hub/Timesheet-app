@@ -614,6 +614,7 @@
     }
     function storageSet(key, val) {
         const old = key.startsWith('timesheet_') ? storageGet(key) : null;
+        if (key.startsWith('timesheet_')) val = stampEdits(old, val, !autoSaving);
         try {
             if (storageAvailable) { localStorage.setItem(key, val); }
         } catch (e) {}
@@ -622,9 +623,37 @@
             idbSet(key, val); // สำรองคู่ขนานเสมอ ไม่รอผลลัพธ์
             // ส่งขึ้นคลาวด์เฉพาะตอนผู้ใช้แก้จริง ไม่ใช่ตอนแอปเซฟอัตโนมัติขณะเปิดตาราง
             // (กันกรณีเครื่องโดนล้างข้อมูลแล้วเอาข้อมูลตั้งต้นในโค้ดไปเขียนทับข้อมูลจริงบนคลาวด์)
-            if (old !== val && !autoSaving) markDirty(key);
+            if (old !== val && !autoSaving && canonRaw(old || "") !== canonRaw(val)) markDirty(key);
         }
     }
+    // ใส่เวลาที่แก้ (t) ให้แต่ละวัน และ mt ให้ค่าตั้งค่าของชีต เพื่อให้หลายเครื่องรวมข้อมูลกันได้แบบ "แก้ล่าสุดชนะ" ทีละวัน
+    // วันที่ค่าไม่เปลี่ยน คงเวลาเดิมไว้ / ค่าที่มาจากการรวมกับคลาวด์ (มี t อยู่แล้ว) ไม่ประทับเวลาใหม่
+    const MONTH_META = ['prevStart', 'prevEnd', 'noteColor', 'noteText'];
+    function sameDay(a, b) {
+        return (a.in || "") === (b.in || "") && (a.out || "") === (b.out || "") && (a.note || "") === (b.note || "");
+    }
+    function stampEdits(oldRaw, newRaw, isUserEdit) {
+        let o = null, n;
+        try { n = JSON.parse(newRaw); } catch (e) { return newRaw; }
+        if (!n || typeof n !== 'object') return newRaw;
+        try { o = JSON.parse(oldRaw || "null"); } catch (e) {}
+        const now = Date.now();
+        const od = (o && o.days) || {};
+        if (n.days) Object.keys(n.days).forEach(d => {
+            const day = n.days[d];
+            if (!day || day.t) return;
+            const prev = od[d];
+            if (prev && sameDay(prev, day)) { if (prev.t) day.t = prev.t; }
+            else if (isUserEdit && (prev || day.in || day.out || day.note)) day.t = now;
+        });
+        if (!n.mt) {
+            const metaChanged = o && MONTH_META.some(f => f in n && (n[f] || "") !== (o[f] || ""));
+            if (metaChanged && isUserEdit) n.mt = now;
+            else if (o && o.mt) n.mt = o.mt;
+        }
+        return JSON.stringify(n);
+    }
+
     function storageAllKeys() {
         let keys = [];
         try {
@@ -1328,18 +1357,18 @@
     function scheduleSyncPush() {
         if (!getSyncConfig() || !syncPullDone) return;
         clearTimeout(syncPushTimer);
-        syncPushTimer = setTimeout(() => syncPush(), 1500);
+        syncPushTimer = setTimeout(() => syncNow(), 1500);
     }
 
+    // ส่งเดือนที่แก้บนเครื่องนี้ขึ้นคลาวด์ (ปกติเรียกหลังดึง+รวมข้อมูลจากคลาวด์แล้ว จึงไม่ทับสิ่งที่เครื่องอื่นแก้)
     async function syncPush(keepalive) {
         const cfg = getSyncConfig();
-        if (!cfg || !syncPullDone || syncInFlight) return;
+        if (!cfg || !syncPullDone) return;
         const dirty = getDirty();
         const keys = Object.keys(dirty);
-        if (!keys.length) return;
+        if (!keys.length) { if (!keepalive) noteSyncOk(); return; }
         const items = {};
         keys.forEach(k => { const v = storageGet(k); if (v !== null) items[k] = v; });
-        syncInFlight = true;
         try {
             const res = await fetch(cfg.url, {
                 method: 'POST',
@@ -1356,24 +1385,54 @@
             setSyncStatus(syncOkText('ซิงก์ขึ้น Google Sheets แล้ว'));
         } catch (e) {
             setSyncStatus(e.message === 'unauthorized' ? '☁️ ซิงก์ไม่สำเร็จ: รหัสลับไม่ถูกต้อง' : '☁️ ยังซิงก์ไม่ได้ (ออฟไลน์?) จะลองใหม่อัตโนมัติ', true);
-        } finally {
-            syncInFlight = false;
         }
-        if (Object.keys(getDirty()).some(k => !keys.includes(k))) scheduleSyncPush();
     }
 
-    function mergeDays(localRaw, remoteRaw) {
-        let local, remote;
-        try { local = JSON.parse(localRaw); remote = JSON.parse(remoteRaw); } catch (e) { return null; }
-        if (!local || !remote || !local.days || !remote.days) return null;
-        Object.keys(remote.days).forEach(d => {
-            const r = remote.days[d] || {};
-            const l = local.days[d] || (local.days[d] = { in: "", out: "" });
-            if (l.note) return;
-            if (!l.in && r.in) l.in = r.in;
-            if (!l.out && r.out) l.out = r.out;
+    // รวมข้อมูลเดือนเดียวกันจากเครื่องนี้กับคลาวด์ ทีละวัน: วันไหนแก้ทีหลัง (t มากกว่า) ชนะ
+    // ข้อมูลเก่าที่ยังไม่มี t: ถ้าเครื่องนี้มีค่าที่ยังไม่ได้ส่ง (dirty) ใช้ของเครื่องนี้แล้วเติมช่องว่างจากคลาวด์ ไม่งั้นใช้ของคลาวด์
+    function canonMonth(obj) {
+        const out = {};
+        MONTH_META.forEach(f => { if (f in obj) out[f] = obj[f]; });
+        if (obj.mt) out.mt = obj.mt;
+        Object.keys(obj).forEach(f => { if (!(f in out) && f !== 'days') out[f] = obj[f]; });
+        out.days = {};
+        Object.keys(obj.days || {}).sort((a, b) => a - b).forEach(d => { out.days[d] = obj.days[d]; });
+        return out;
+    }
+    function mergeMonth(localRaw, remoteRaw, localDirty) {
+        let l, r;
+        try { l = JSON.parse(localRaw); r = JSON.parse(remoteRaw); } catch (e) { return null; }
+        if (!l || !r || typeof l !== 'object' || typeof r !== 'object') return null;
+        const res = {};
+        const lmt = l.mt || 0, rmt = r.mt || 0;
+        const metaSrc = lmt > rmt ? l : rmt > lmt ? r : (localDirty ? l : r);
+        const metaOther = metaSrc === l ? r : l;
+        MONTH_META.forEach(f => {
+            if (f in metaSrc) res[f] = metaSrc[f];
+            else if (f in metaOther) res[f] = metaOther[f];
         });
-        return JSON.stringify(local);
+        if (Math.max(lmt, rmt)) res.mt = Math.max(lmt, rmt);
+        res.days = {};
+        const ld = l.days || {}, rd = r.days || {};
+        const all = new Set([...Object.keys(ld), ...Object.keys(rd)]);
+        all.forEach(d => {
+            const a = ld[d], b = rd[d];
+            if (!a || !b) { res.days[d] = a || b; return; }
+            const at = a.t || 0, bt = b.t || 0;
+            if (at !== bt) { res.days[d] = at > bt ? a : b; return; }
+            if (sameDay(a, b) || !localDirty) { res.days[d] = b; return; }
+            const m = Object.assign({}, a);
+            if (!m.note) {
+                if (!m.in && b.in) m.in = b.in;
+                if (!m.out && b.out) m.out = b.out;
+                if (!m.in && !m.out && b.note) m.note = b.note;
+            }
+            res.days[d] = m;
+        });
+        return JSON.stringify(canonMonth(res));
+    }
+    function canonRaw(raw) {
+        try { const o = JSON.parse(raw); return o && typeof o === 'object' ? JSON.stringify(canonMonth(o)) : raw; } catch (e) { return raw; }
     }
 
     // ส่งข้อมูลตั้งต้นที่ฝังในโค้ด (เช่น วันที่กู้คืนหลังข้อมูลหาย) ขึ้นคลาวด์ครั้งเดียว
@@ -1427,11 +1486,11 @@
         return true;
     }
 
-    // ดึงข้อมูลจากคลาวด์มารวมกับเครื่องนี้ คืนค่า true ถ้ามีข้อมูลในเครื่องเปลี่ยน
-    async function syncPull() {
+    // ดึงข้อมูลจากคลาวด์มารวมกับเครื่องนี้ (ทีละวัน) คืนค่า true ถ้ามีข้อมูลในเครื่องเปลี่ยน
+    async function syncPull(quiet) {
         const cfg = getSyncConfig();
         if (!cfg) return false;
-        setSyncStatus('☁️ กำลังซิงก์...');
+        if (!quiet) setSyncStatus('☁️ กำลังซิงก์...');
         try {
             const sep = cfg.url.includes('?') ? '&' : '?';
             const res = await fetch(`${cfg.url}${sep}secret=${encodeURIComponent(cfg.secret)}&t=${Date.now()}`, { cache: 'no-store' });
@@ -1442,21 +1501,17 @@
             let changed = false;
             Object.keys(remote).forEach(k => {
                 if (!k.startsWith('timesheet_')) return;
-                if (dirty[k]) {
-                    // แก้บนเครื่องนี้ก่อนซิงก์ได้ (เช่นเครื่องเพิ่งโดนล้าง แล้วกรอกตอนออฟไลน์): เติมวันที่เครื่องนี้ว่างจากคลาวด์ ไม่ทับทั้งเดือน
-                    const merged = mergeDays(storageGet(k), remote[k]);
-                    if (merged !== null && merged !== storageGet(k)) {
-                        autoSaving = true;
-                        try { storageSet(k, merged); } finally { autoSaving = false; }
-                        changed = true;
-                    }
-                    return;
-                }
-                if (storageGet(k) !== remote[k]) {
+                const local = storageGet(k);
+                let merged = local === null ? canonRaw(remote[k]) : mergeMonth(local, remote[k], !!dirty[k]);
+                if (merged === null) merged = dirty[k] ? local : remote[k];
+                if (merged !== local && canonRaw(merged) !== canonRaw(local || "")) {
                     autoSaving = true;
-                    try { storageSet(k, remote[k]); } finally { autoSaving = false; }
+                    try { storageSet(k, merged); } finally { autoSaving = false; }
                     changed = true;
                 }
+                // ผลรวมต่างจากคลาวด์ = เครื่องนี้มีวันที่ใหม่กว่า ต้องส่งขึ้นไป / เท่ากันแล้วไม่ต้องส่ง
+                if (canonRaw(storageGet(k)) !== canonRaw(remote[k])) dirty[k] = 1;
+                else delete dirty[k];
             });
             // ข้อมูลที่มีแค่บนเครื่องนี้ (เช่นตอนเริ่มเปิดซิงก์ครั้งแรก) ให้ส่งขึ้นคลาวด์ด้วย
             storageAllKeys().forEach(k => {
@@ -1467,7 +1522,6 @@
             if (applyDataFixesOnce()) changed = true;
             seedInitDataOnce();
             setSyncStatus(syncOkText('ซิงก์กับ Google Sheets แล้ว'));
-            syncPush();
             return changed;
         } catch (e) {
             setSyncStatus(e.message === 'unauthorized' ? '☁️ ซิงก์ไม่สำเร็จ: รหัสลับไม่ถูกต้อง' : '☁️ เชื่อมต่อ Google Sheets ไม่ได้ (ออฟไลน์?) จะลองใหม่อัตโนมัติ', true);
@@ -1475,14 +1529,35 @@
         }
     }
 
-    async function syncNow() {
-        const changed = await syncPull();
-        if (changed) {
-            changeMonth();
-            if (document.getElementById('view-monthly').classList.contains('active')) renderMonthlySummary();
-            loadRatesIntoForm();
+    // รอบซิงก์เต็ม: ดึง+รวมจากคลาวด์ก่อน แล้วค่อยส่งของที่แก้ขึ้นไป (ทำทีละรอบ ถ้าถูกเรียกซ้ำระหว่างทำจะทำอีกรอบต่อท้าย)
+    let syncAgain = false;
+    async function syncNow(quiet) {
+        if (!getSyncConfig()) return;
+        if (syncInFlight) { syncAgain = true; return; }
+        syncInFlight = true;
+        try {
+            do {
+                syncAgain = false;
+                const changed = await syncPull(quiet);
+                if (changed) {
+                    changeMonth();
+                    if (document.getElementById('view-monthly').classList.contains('active')) renderMonthlySummary();
+                    loadRatesIntoForm();
+                }
+                if (syncPullDone) await syncPush();
+            } while (syncAgain);
+        } finally {
+            syncInFlight = false;
         }
     }
+
+    // ระหว่างเปิดแอปค้างไว้ เช็กข้อมูลจากเครื่องอื่นทุก 1 นาที (ข้ามรอบที่กำลังพิมพ์/เลือกเวลาอยู่ จะได้ไม่วาดตารางใหม่ทับ)
+    setInterval(() => {
+        if (document.visibilityState !== 'visible' || !getSyncConfig() || !tableReady) return;
+        const a = document.activeElement;
+        if (a && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName)) return;
+        syncNow(true);
+    }, 60000);
 
     function loadSyncConfigIntoForm() {
         const cfg = getSyncConfig();
@@ -1510,7 +1585,7 @@
         setSyncStatus('');
     }
 
-    window.addEventListener('online', () => { if (syncPullDone) syncPush(); else syncNow(); });
+    window.addEventListener('online', () => syncNow());
 
     // Register service worker for offline support (only works when served over http/https, not file://)
     if ("serviceWorker" in navigator && location.protocol.startsWith("http")) {
