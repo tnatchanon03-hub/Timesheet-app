@@ -411,7 +411,7 @@
                 <input type="number" id="set-otRate" step="0.01" inputmode="decimal">
             </div>
             <div class="settings-row">
-                <label>อัตราค่าตอบแทนวันอาทิตย์ (บาท/วัน)</label>
+                <label>อัตราค่าตอบแทนวันอาทิตย์ (บาท/วัน 8 ชม.)</label>
                 <input type="number" id="set-sunRate" step="0.01" inputmode="decimal">
             </div>
             <button class="btn btn-primary" onclick="saveRates()">บันทึกค่าตั้งค่า</button>
@@ -888,6 +888,23 @@
         return `${n.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2})} บาท`;
     }
 
+    // นาทีพักที่ต้องหัก: 1 ชม. ทุกวัน ยกเว้นวันอาทิตย์ที่เลิกงานไม่เกินเที่ยง (ยังไม่ถึงเวลาพัก)
+    function breakMins(endMins, isSun) {
+        return isSun && endMins <= 720 ? 0 : 60;
+    }
+
+    // คิดโอทีและรายได้ของหนึ่งวัน (ใช้ร่วมกันทั้งแท็บรายวันและสรุปทุกเดือน)
+    // วันธรรมดา: เทียบกับ 8 ชม. เกิน = โอทีบวก, ไม่ถึง = ติดลบ (หักออกจากโอทีรวม)
+    // วันอาทิตย์: ค่าแรงรายชั่วโมง (อัตราต่อวัน ÷ 8) × ชั่วโมงที่ทำ ไม่มีติดลบ, ส่วนที่เกิน 8 ชม. คิดเป็นโอที
+    function calcDayPay(totalMins, isSun, rates) {
+        const otMins = isSun ? Math.max(0, totalMins - 480) : totalMins - 480;
+        return {
+            otMins,
+            otMoney: (otMins / 60) * rates.otRate,
+            sunMoney: isSun ? (rates.sunRate / 8) * (Math.min(totalMins, 480) / 60) : 0
+        };
+    }
+
     function calc() {
         const rates = getRates();
         document.getElementById('base-salary-display').innerText = fmtMoney(rates.baseSalary);
@@ -911,27 +928,19 @@
                 let end = outH * 60 + outM;
                 if (end <= start) end += 1440;
 
-                let totalMins = end - start - 60; // หักพักเที่ยง 1 ชม.
+                let totalMins = end - start - breakMins(end, meta.isSun);
                 if (totalMins < 0) totalMins = 0;
 
                 tWorkMins += totalMins;
                 wStr = `${Math.floor(totalMins/60)}:${(totalMins%60).toString().padStart(2,'0')}`;
 
-                // ทำงานเกิน 8 ชม. = โอทีบวก, ทำงานไม่ถึง 8 ชม. = ติดลบ (หักออกจากโอทีรวม)
-                let otMins = totalMins - 480;
-                tOtMins += otMins;
-                oStr = formatSignedMins(otMins);
-
-                let otEarn = (otMins / 60) * rates.otRate;
-                tOtMoney += otEarn;
-
-                if (meta.isSun) {
-                    tSunCount++;
-                    tSunMoney += rates.sunRate;
-                    dayMoney = rates.sunRate + otEarn;
-                } else {
-                    dayMoney = otEarn;
-                }
+                const pay = calcDayPay(totalMins, meta.isSun, rates);
+                tOtMins += pay.otMins;
+                oStr = formatSignedMins(pay.otMins);
+                tOtMoney += pay.otMoney;
+                tSunMoney += pay.sunMoney;
+                if (meta.isSun) tSunCount++;
+                dayMoney = pay.otMoney + pay.sunMoney;
             }
 
             document.getElementById(`work-${id}`).innerText = wStr;
@@ -1069,13 +1078,14 @@
             const [outH, outM] = entry.out.split(':').map(Number);
             let start = inH * 60 + inM, end = outH * 60 + outM;
             if (end <= start) end += 1440;
-            let totalMins = end - start - 60;
+            let totalMins = end - start - breakMins(end, isSun);
             if (totalMins < 0) totalMins = 0;
             result.workMins += totalMins;
-            const otMins = totalMins - 480;
-            result.otMins += otMins;
-            result.otMoney += (otMins / 60) * rates.otRate;
-            if (isSun) { result.sunCount++; result.sunMoney += rates.sunRate; }
+            const pay = calcDayPay(totalMins, isSun, rates);
+            result.otMins += pay.otMins;
+            result.otMoney += pay.otMoney;
+            result.sunMoney += pay.sunMoney;
+            if (isSun) result.sunCount++;
         }
 
         // ถ้าเดือนถัดไปตั้งค่าดึงวันท้ายเดือนนี้ไปรวมกับรอบจ่ายของมัน (แถบเหลือง) ไม่นับซ้ำในเดือนนี้
