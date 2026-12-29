@@ -888,6 +888,11 @@
         return `${n.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2})} บาท`;
     }
 
+    // นาทีพักที่ต้องหัก: 1 ชม. ทุกวัน ยกเว้นวันอาทิตย์ที่เลิกงานไม่เกินเที่ยง (ยังไม่ถึงเวลาพัก)
+    function breakMins(endMins, isSun) {
+        return isSun && endMins <= 720 ? 0 : 60;
+    }
+
     // คิดโอทีและรายได้ของหนึ่งวัน (ใช้ร่วมกันทั้งแท็บรายวันและสรุปทุกเดือน)
     // วันธรรมดา: เทียบกับ 8 ชม. เกิน = โอทีบวก, ไม่ถึง = ติดลบ (หักออกจากโอทีรวม)
     // วันอาทิตย์: ค่าแรงรายชั่วโมง (อัตราต่อวัน ÷ 8) × ชั่วโมงที่ทำ ไม่มีติดลบ, ส่วนที่เกิน 8 ชม. คิดเป็นโอที
@@ -923,7 +928,7 @@
                 let end = outH * 60 + outM;
                 if (end <= start) end += 1440;
 
-                let totalMins = end - start - 60; // หักพักเที่ยง 1 ชม.
+                let totalMins = end - start - breakMins(end, meta.isSun);
                 if (totalMins < 0) totalMins = 0;
 
                 tWorkMins += totalMins;
@@ -1073,7 +1078,7 @@
             const [outH, outM] = entry.out.split(':').map(Number);
             let start = inH * 60 + inM, end = outH * 60 + outM;
             if (end <= start) end += 1440;
-            let totalMins = end - start - 60;
+            let totalMins = end - start - breakMins(end, isSun);
             if (totalMins < 0) totalMins = 0;
             result.workMins += totalMins;
             const pay = calcDayPay(totalMins, isSun, rates);
