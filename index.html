@@ -217,6 +217,24 @@
         .theme-opt .t { font-weight: 700; font-size: .85rem; }
         .theme-opt .d { font-size: .72rem; color: var(--muted); }
 
+        :root { --mu-main: var(--accent); --mu-ok: var(--pos); --mu-bad: var(--neg); --mu-on: var(--surface); --mu-z: 30; --mu-bottom: calc(env(safe-area-inset-bottom, 0px) + 84px); }
+        /* ---------- mu-: สถานะขยับได้ / ปุ่มเลิกทำ / กดค้างยืนยัน ---------- */
+        .mu-st[data-st]::before { content: ""; display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box; width: 14px; height: 14px; margin-right: 5px; border-radius: 50%; vertical-align: -2px; font: 700 9px/1 system-ui, sans-serif; color: var(--mu-on); }
+        .mu-st[data-st="busy"]::before { border: 2px solid currentColor; color: var(--mu-main); border-right-color: transparent; animation: mu-spin .8s linear infinite; }
+        .mu-st[data-st="ok"]::before { content: "✓"; background: var(--mu-ok); animation: mu-pop .3s ease-out; }
+        .mu-st[data-st="err"]::before { content: "✕"; background: var(--mu-bad); animation: mu-pop .3s ease-out; }
+        @keyframes mu-spin { to { transform: rotate(360deg); } }
+        @keyframes mu-pop { from { transform: scale(.3); opacity: 0; } 70% { transform: scale(1.2); opacity: 1; } to { transform: scale(1); } }
+        .mu-undo { position: fixed; left: 50%; bottom: var(--mu-bottom); z-index: var(--mu-z); display: flex; align-items: center; gap: 4px; box-sizing: border-box; width: max-content; max-width: calc(100% - 24px); padding: 4px 4px 4px 16px; border-radius: 26px; background: #20262c; color: #fff; font-size: 14px; line-height: 1.35; box-shadow: 0 6px 22px rgba(0,0,0,.28); transform: translateX(-50%); animation: mu-up .22s ease-out; }
+        .mu-undo[hidden] { display: none; }
+        .mu-undo button { flex: none; min-width: 44px; min-height: 44px; padding: 0 14px; border: 0; border-radius: 22px; background: transparent; color: #ffd58a; font: inherit; font-weight: 700; cursor: pointer; }
+        @keyframes mu-up { from { transform: translate(-50%, 16px); opacity: 0; } to { transform: translate(-50%, 0); opacity: 1; } }
+        .mu-hold { position: relative; overflow: hidden; touch-action: manipulation; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+        .mu-hold::after { content: ""; position: absolute; inset: 0; background: currentColor; opacity: .22; transform: scaleX(0); transform-origin: left; transition: transform .15s; pointer-events: none; }
+        .mu-hold.mu-on::after { transform: scaleX(1); transition: transform var(--mu-ms, 900ms) linear; }
+        @media (prefers-reduced-motion: reduce) { .mu-st::before, .mu-undo { animation: none !important; } .mu-hold::after { transition: none !important; } }
+        body.exporting .mu-undo { display: none; }
+
         @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
     </style>
 </head>
@@ -336,8 +354,8 @@
                     <input type="number" id="prev-end" placeholder="31" min="1" max="31" inputmode="numeric" onchange="updateStructure()">
                 </div>
             </details>
-            <div class="save-status" id="saveStatus"></div>
-            <div class="sync-status" id="syncStatus"></div>
+            <div class="save-status mu-st" id="saveStatus"></div>
+            <div class="sync-status mu-st" id="syncStatus"></div>
         </section>
 
         <div class="btn-row no-export">
@@ -443,8 +461,8 @@
                 <input type="password" id="sync-secret" autocomplete="off" autocapitalize="off" spellcheck="false">
             </div>
             <button class="btn btn-primary" onclick="saveSyncConfig()">บันทึกและซิงก์ตอนนี้</button>
-            <button class="btn btn-secondary" onclick="disconnectSync()">ยกเลิกการซิงก์บนเครื่องนี้</button>
-            <div class="sync-status" id="syncStatusSettings" style="margin-top:8px;"></div>
+            <button class="btn btn-secondary" id="btn-sync-off">กดค้างเพื่อยกเลิกการซิงก์บนเครื่องนี้</button>
+            <div class="sync-status mu-st" id="syncStatusSettings" style="margin-top:8px;"></div>
         </div>
 
         <div class="card">
@@ -612,6 +630,37 @@
         } catch (e) {}
         return memoryStore[key] || null;
     }
+    // ---- mu: ปุ่มเลิกทำ + กดค้างยืนยัน (เขียนเอง ไม่ใช้ไลบรารี) ----
+    let muUndoTimer = 0;
+    function muUndoHide() { const p = document.getElementById('muUndo'); clearTimeout(muUndoTimer); if (p) p.remove(); }
+    function muUndo(text, undo, ms) {
+        muUndoHide();
+        const p = document.createElement('div'), t = document.createElement('span'), b = document.createElement('button');
+        p.id = 'muUndo'; p.className = 'mu-undo'; p.setAttribute('role', 'status');
+        t.textContent = text; b.type = 'button'; b.textContent = 'เลิกทำ';
+        b.onclick = () => { muUndoHide(); undo(); };
+        p.append(t, b); document.body.appendChild(p);
+        muUndoTimer = setTimeout(muUndoHide, ms || 7000);
+    }
+    // กดค้างครบเวลา = ทำ, ปล่อยก่อน = ไม่ทำ · โปรแกรมอ่านหน้าจอกดค้างไม่ได้ จึงให้แตะ 2 ครั้งแทน
+    function muHold(btn, go, early, ms) {
+        ms = ms || 900; let timer = 0, sure = 0, x = 0, y = 0, held = false, done = false;
+        const stop = () => { clearTimeout(timer); timer = 0; btn.classList.remove('mu-on'); };
+        const start = () => { if (timer || btn.disabled) return; held = true; done = false; btn.classList.add('mu-on'); timer = setTimeout(() => { stop(); done = true; go(); }, ms); };
+        btn.classList.add('mu-hold'); btn.style.setProperty('--mu-ms', ms + 'ms');
+        btn.addEventListener('pointerdown', e => { if (e.button) return; x = e.clientX; y = e.clientY; start(); });
+        btn.addEventListener('pointermove', e => { if (timer && Math.hypot(e.clientX - x, e.clientY - y) > 14) stop(); });
+        ['pointerup', 'pointercancel', 'pointerleave', 'blur'].forEach(n => btn.addEventListener(n, stop));
+        btn.addEventListener('contextmenu', e => e.preventDefault());
+        btn.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); if (!e.repeat) start(); } });
+        btn.addEventListener('keyup', stop);
+        btn.addEventListener('click', e => {
+            e.preventDefault(); stop();
+            if (held) { held = false; if (!done) early(false); return; }
+            if (Date.now() - sure < 6000) { sure = 0; go(); } else { sure = Date.now(); early(true); }
+        });
+    }
+
     function storageSet(key, val) {
         const old = key.startsWith('timesheet_') ? storageGet(key) : null;
         if (key.startsWith('timesheet_')) val = stampEdits(old, val, !autoSaving);
@@ -739,6 +788,7 @@
     }
 
     function changeMonth() {
+        muUndoHide();
         const saved = storageGet(getStorageKey());
         try { localStorage.setItem(LAST_MONTH_KEY, JSON.stringify({ y: +document.getElementById('sel-year').value, m: +document.getElementById('sel-month').value })); } catch (e) {}
         const y = parseInt(document.getElementById('sel-year').value);
@@ -845,14 +895,32 @@
             document.getElementById(`out-${id}`).value = "";
         }
     }
+    // ปุ่มเลิกทำของ 1 วัน: จำค่าก่อนแก้ไว้ แล้วใส่คืนผ่าน calc() เหมือนผู้ใช้แก้เอง (ซิงก์ตามปกติ)
+    function dayValue(id) {
+        return { in: document.getElementById(`in-${id}`).value, out: document.getElementById(`out-${id}`).value, note: window.rowMeta[id].note || "" };
+    }
+    function offerDayUndo(id, old, text) {
+        const now = dayValue(id), sheet = getStorageKey();
+        if (sameDay(old, now)) return;
+        muUndo(text, () => {
+            if (getStorageKey() !== sheet || !window.rowMeta[id]) return;
+            setRowNote(id, old.note);
+            document.getElementById(`in-${id}`).value = old.in;
+            document.getElementById(`out-${id}`).value = old.out;
+            calc();
+            renderPunchCard();
+        });
+    }
     function editNote(id) {
         const meta = window.rowMeta[id];
         if (!meta) return;
         const label = `${meta.d} ${monthsThai[meta.m]}`;
         const v = prompt(`หมายเหตุวันที่ ${label} (แสดงแทนเวลาเข้า-ออก)\nเช่น ลาป่วย, ลากิจ, ลาพักร้อน, วันหยุด\n\nเว้นว่างแล้วกด OK เพื่อลบหมายเหตุ และกลับไปใส่เวลา`, meta.note);
         if (v === null) return;
+        const old = dayValue(id);
         setRowNote(id, v.trim());
         calc();
+        offerDayUndo(id, old, v.trim() ? `ใส่หมายเหตุวันที่ ${label} แล้ว` : `ลบหมายเหตุวันที่ ${label} แล้ว`);
     }
 
     function hexToRgba(hex, a) {
@@ -1009,9 +1077,10 @@
 
         const status = document.getElementById('saveStatus');
         if (status) {
-            status.innerText = storageAvailable ? "💾 บันทึกอัตโนมัติเรียบร้อย" : "⚠️ บันทึกชั่วคราว (โหมดส่วนตัว/ไม่รองรับการจำข้อมูล)";
+            status.innerText = storageAvailable ? "บันทึกอัตโนมัติเรียบร้อย" : "⚠️ บันทึกชั่วคราว (โหมดส่วนตัว/ไม่รองรับการจำข้อมูล)";
+            if (storageAvailable) status.dataset.st = 'ok'; else delete status.dataset.st;
             clearTimeout(window.__statusTimer);
-            window.__statusTimer = setTimeout(() => { status.innerText = ""; }, 2500);
+            window.__statusTimer = setTimeout(() => { status.innerText = ""; delete status.dataset.st; }, 2500);
         }
     }
 
@@ -1192,6 +1261,17 @@
         URL.revokeObjectURL(link.href);
     }
 
+    // ค่าที่ใช้ตอนกดเลิกทำหลังนำเข้าไฟล์: ค่าเดิมทั้งหมด + วันที่ไฟล์เพิ่มเข้ามาให้เป็นช่องว่าง (ไม่งั้นการซิงก์จะดึงกลับมา)
+    function importUndoValue(oldRaw, newRaw) {
+        let o = null, n = null;
+        try { n = JSON.parse(newRaw); } catch (e) {}
+        try { o = oldRaw ? JSON.parse(oldRaw) : null; } catch (e) {}
+        if (!n || !n.days) return oldRaw;
+        o = o || {};
+        o.days = o.days || {};
+        Object.keys(n.days).forEach(d => { if (!o.days[d]) o.days[d] = { in: "", out: "", note: "" }; });
+        return JSON.stringify(o);
+    }
     function importBackup(event) {
         const file = event.target.files[0];
         if (!file) return;
@@ -1201,13 +1281,17 @@
                 const parsed = JSON.parse(reader.result);
                 const entries = parsed.data || parsed; // support raw or wrapped format
                 let count = 0;
+                const before = {};
+                Object.keys(entries).forEach(k => { if (k.startsWith('timesheet_')) before[k] = storageGet(k); });
                 Object.keys(entries).forEach(k => {
                     if (k.startsWith('timesheet_')) { storageSet(k, entries[k]); count++; }
                 });
-                alert(`กู้คืนข้อมูลสำเร็จ (${count} รายการ)`);
-                changeMonth();
-                renderMonthlySummary();
-                loadRatesIntoForm();
+                const show = () => { changeMonth(); renderMonthlySummary(); loadRatesIntoForm(); };
+                show();
+                muUndo(`กู้คืนข้อมูลแล้ว ${count} รายการ`, () => {
+                    Object.keys(before).forEach(k => { const raw = importUndoValue(before[k], entries[k]); if (raw != null) storageSet(k, raw); });
+                    show();
+                }, 15000);
             } catch (e) {
                 alert('ไฟล์สำรองไม่ถูกต้อง หรือเสียหาย');
             }
@@ -1310,7 +1394,9 @@
         ['syncStatus', 'syncStatusSettings'].forEach(id => {
             const el = document.getElementById(id);
             if (!el) return;
-            el.innerText = text;
+            const st = !text ? '' : /กำลัง/.test(text) ? 'busy' : isError || /ไม่สำเร็จ|ไม่ได้/.test(text) ? 'err' : /แล้ว|ล่าสุด/.test(text) ? 'ok' : '';
+            el.innerText = st ? text.replace(/^☁️\s*/, '') : text;
+            if (st) el.dataset.st = st; else delete el.dataset.st;
             el.classList.toggle('error', !!isError);
         });
         renderSyncWarning();
@@ -1587,13 +1673,13 @@
         syncNow();
     }
     function disconnectSync() {
-        if (!confirm('ยกเลิกการซิงก์บนเครื่องนี้? (ข้อมูลบน Google Sheets ยังอยู่ครบ)')) return;
         try { localStorage.removeItem(SYNC_CONFIG_KEY); } catch (e) {}
         delete memoryStore[SYNC_CONFIG_KEY];
         syncPullDone = false;
         loadSyncConfigIntoForm();
-        setSyncStatus('');
+        setSyncStatus('ยกเลิกการซิงก์บนเครื่องนี้แล้ว (ข้อมูลบน Google Sheets ยังอยู่ครบ)');
     }
+    muHold(document.getElementById('btn-sync-off'), disconnectSync, again => setSyncStatus(again ? 'แตะอีกครั้งเพื่อยืนยันยกเลิกการซิงก์' : 'กดปุ่มค้างไว้ประมาณ 1 วินาที (ข้อมูลบน Google Sheets ยังอยู่ครบ)'));
 
     window.addEventListener('online', () => syncNow());
 
@@ -1741,9 +1827,11 @@
         // กันเวลาออกที่ปัดลงแล้วน้อยกว่าเวลาเข้า (จะถูกนับเป็นกะข้ามคืน)
         const inV = document.getElementById(`in-${id}`).value;
         if (kind === 'out' && inV && t < inV) t = inV;
+        const old = dayValue(id);
         el.value = t;
         calc();
         renderPunchCard();
+        offerDayUndo(id, old, `ลงเวลา${kind === 'in' ? 'เข้า' : 'ออก'} ${t} แล้ว`);
         const row = document.getElementById(`row-${id}`);
         row.classList.remove('flash'); void row.offsetWidth; row.classList.add('flash');
         row.scrollIntoView({ behavior: 'smooth', block: 'center' });
